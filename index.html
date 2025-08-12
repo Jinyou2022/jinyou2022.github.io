@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <title>GPU 性能测试（WebGL2）</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <style>
+    html, body { margin:0; height:100%; background:#0d0f14; color:#e5e7eb; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans", "Microsoft YaHei"; }
+    canvas { position:fixed; inset:0; width:100vw; height:100vh; display:block; }
+    .panel {
+      position: fixed; top: 12px; left: 12px; z-index: 10;
+      background: rgba(17,24,39,0.7); backdrop-filter: blur(8px);
+      border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 12px 14px; min-width: 280px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+    }
+    .row { display:flex; align-items:center; gap:8px; margin:8px 0; }
+    .row label { flex: 0 0 92px; color:#cbd5e1; font-size: 12px; }
+    .row input[type="range"] { flex:1; }
+    .row input[type="number"] { width: 96px; background:#0b1220; color:#e5e7eb; border:1px solid #263043; border-radius:6px; padding:4px 6px; }
+    select, button {
+      background:#0b1220; color:#e5e7eb; border:1px solid #263043; border-radius:6px; padding:6px 8px;
+    }
+    .stats { display:grid; grid-template-columns: 1fr 1fr; gap:6px 12px; font-size:12px; margin-top:8px; }
+    .stats div { color:#cbd5e1; }
+    .accent { color:#8bdbff; }
+    .warn { color:#fbbf24; }
+    a { color:#8bdbff; text-decoration: none; border-bottom: 1px dotted #2dd4bf; }
+  </style>
+</head>
+<body>
+  <canvas id="gfx"></canvas>
+
+  <div class="panel">
+    <div class="row">
+      <label>模式</label>
+      <select id="mode">
+        <option value="fragment">片元压力（分形）</option>
+        <option value="instanced">实例压力（三角网格）</option>
+      </select>
+    </div>
+
+    <div class="row" id="row-iter">
+      <label>迭代次数</label>
+      <input id="iterRange" type="range" min="50" max="3000" step="10" value="800">
+      <input id="iterNum" type="number" min="50" max="3000" step="10" value="800">
+    </div>
+
+    <div class="row" id="row-count" style="display:none">
+      <label>实例数量</label>
+      <input id="countRange" type="range" min="10000" max="1000000" step="1000" value="200000">
+      <input id="countNum" type="number" min="10000" max="1000000" step="1000" value="200000">
+    </div>
+
+    <div class="row">
+      <label>分辨率缩放</label>
+      <input id="scaleRange" type="range" min="0.50" max="2.00" step="0.05" value="1.00">
+      <input id="scaleNum" type="number" min="0.50" max="2.00" step="0.05" value="1.00">
+    </div>
+
+    <div class="row">
+      <label>动画</label>
+      <button id="toggle">暂停</button>
+      <button id="reset">重置统计</button>
+    </div>
+
+    <div class="stats">
+      <div>FPS：</div><div id="fps" class="accent">-</div>
+      <div>CPU/frame：</div><div id="cpu" class="accent">-</div>
+      <div>GPU/frame：</div><div id="gpu" class="accent">N/A</div>
+      <div>像素：</div><div id="px" class="accent">-</div>
+      <div>绘制模式：</div><div id="modeLabel" class="accent">fragment</div>
+      <div>说明：</div><div id="note" class="warn">GPU 计时器依赖浏览器扩展</div>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('gfx');
+    const gl = canvas.getContext('webgl2', { antialias:false, alpha:false, powerPreference:'high-performance' });
+    if (!gl) { alert('需要 WebGL2 支持'); throw new Error('WebGL2 not available'); }
+
+    // Timer query (GPU time)
+    const timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    let queryInFlight = null;
+    let pendingQueries = [];
+
+    function beginGpuTimer() {
+      if (!timerExt || queryInFlight) return;
+      const q = gl.createQuery();
+      gl.beginQuery(timerExt.TIME_ELAPSED_EXT, q);
+      queryInFlight = q;
+    }
+    function endGpuTimer() {
+      if (!timerExt || !queryInFlight) return;
+      gl.endQuery(timerExt.TIME_ELAPSED_EXT);
+      pendingQueries.push(queryInFlight);
+      queryInFlight = null;
+    }
+    function pollGpuTime() {
+      if (!timerExt) return null;
+      if (pendingQueries.length === 0) return null;
+      const q = pendingQueries[0];
+      const available = gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE);
+      const disjoint = gl.getParameter(timerExt.GPU_DISJOINT_EXT);
+      if (available && !disjoint) {
+        const ns = gl.getQueryParameter(q, gl.QUERY_RESULT);
+        gl.deleteQuery(q);
+        pendingQueries.shift();
+        return ns / 1e6; // ms
+      }
+      if (available) { gl.deleteQuery(q); pendingQueries.shift(); }
+      return null;
+    }
+
+    // Shaders
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(s);
+        console.error(log); throw new Error(log);
+      }
+      return s;
+    }
+    function program(vs, fs) {
+      const p = gl.createProgram();
+      gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+      gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        const log = gl.getProgramInfoLog(p);
+        console.error(log); throw new Error(log);
+      }
+      return p;
+    }
+
+    // Fullscreen triangle (fragment stress)
+    const vsQuad = `#version 300 es
+    precision highp float;
+    out vec2 v_uv;
+    void main() {
+      vec2 P[3];
+      P[0]=vec2(-1.0,-1.0); P[1]=vec2(3.0,-1.0); P[2]=vec2(-1.0,3.0);
+      v_uv = (P[gl_VertexID] + 1.0) * 0.5;
+      gl_Position = vec4(P[gl_VertexID], 0.0, 1.0);
+    }`;
+
+    const fsMandelbrot = `#version 300 es
+    precision highp float;
+    in vec2 v_uv;
+    out vec4 fragColor;
+    uniform vec2 uRes;
+    uniform float uTime;
+    uniform int uIter;
+
+    // Convert uv-> complex plane with gentle zoom + time-based swirl
+    vec3 palette(float t){
+      return 0.5 + 0.5 * cos(6.28318 * (vec3(0.0,0.33,0.67) + t));
+    }
+
+    void main(){
+      // pixel coordinates
+      vec2 frag = v_uv * uRes;
+      float s = min(uRes.x, uRes.y);
+      // scale and pan with subtle animation to avoid static cache fits
+      float zoom = 0.8 + 0.2 * sin(uTime*0.07);
+      vec2 center = vec2(-0.5 + 0.1*sin(uTime*0.11), 0.0 + 0.1*cos(uTime*0.09));
+      vec2 z0 = ((frag - 0.5*uRes) / s) / zoom + center;
+
+      vec2 z = vec2(0.0);
+      float i;
+      for (int k=0; k<10000; ++k) { // large upper bound; break by uIter
+        if (k >= uIter) { i = float(k); break; }
+        // z = z^2 + c
+        vec2 z2 = vec2(z.x*z.x - z.y*z.y, 2.0*z.x*z.y) + z0;
+        z = z2;
+        if (dot(z,z) > 4.0) { i = float(k); break; }
+      }
+
+      // smooth coloring
+      float m = clamp(i / float(uIter), 0.0, 1.0);
+      float sm = m;
+      if (dot(z,z) > 0.0) {
+        float nu = log2(log(length(z))) ;
+        sm = clamp((i - nu) / float(uIter), 0.0, 1.0);
+      }
+      vec3 col = palette(sm*0.75 + 0.25);
+      col *= mix(0.7, 1.3, sm);
+      fragColor = vec4(pow(col, vec3(1.0/2.2)), 1.0);
+    }`;
+
+    const progFrag = program(vsQuad, fsMandelbrot);
+    const uRes = gl.getUniformLocation(progFrag, 'uRes');
+    const uTime = gl.getUniformLocation(progFrag, 'uTime');
+    const uIter = gl.getUniformLocation(progFrag, 'uIter');
+
+    // Instanced grid (geometry/raster stress)
+    const vsInstanced = `#version 300 es
+    precision highp float;
+    layout(location=0) in vec2 a_pos; // unit quad corners (-0.5..0.5)
+    uniform vec2 uCanvas; // pixel size
+    uniform int uCols;
+    uniform int uRows;
+    uniform float uTime;
+    uniform float uFill; // cell fill ratio
+    out vec3 v_color;
+
+    void main(){
+      int id = gl_InstanceID;
+      int x = id % uCols;
+      int y = id / uCols;
+      // grid -> NDC
+      vec2 cell = vec2(float(x), float(y));
+      vec2 grid = vec2(float(uCols), float(uRows));
+      vec2 cellSize = 2.0 / grid; // NDC size
+      vec2 center = (cell / grid) * 2.0 - 1.0 + cellSize * 0.5;
+
+      // slight animated jitter (ALU load, break perfect overdraw)
+      float fx = sin(float(id)*0.000123 + uTime*0.9);
+      float fy = cos(float(id)*0.000157 + uTime*0.7);
+      vec2 jitter = vec2(fx, fy) * cellSize * 0.15;
+
+      // quad vertex within cell
+      vec2 pos = center + (a_pos * uFill + jitter) * cellSize;
+
+      // aspect correction (keep shapes from stretching)
+      float aspect = uCanvas.x / uCanvas.y;
+      pos.x *= aspect;
+
+      gl_Position = vec4(pos, 0.0, 1.0);
+
+      // color by id (vary to disable early-Z merges)
+      v_color = vec3(fract(float(id)*0.618), fract(float(id)*0.381), fract(float(id)*0.279));
+    }`;
+
+    const fsInstanced = `#version 300 es
+    precision highp float;
+    in vec3 v_color;
+    out vec4 fragColor;
+    void main(){
+      fragColor = vec4(pow(v_color, vec3(1.0/2.2)), 1.0);
+    }`;
+
+    const progInst = program(vsInstanced, fsInstanced);
+    const uCanvas = gl.getUniformLocation(progInst, 'uCanvas');
+    const uCols = gl.getUniformLocation(progInst, 'uCols');
+    const uRows = gl.getUniformLocation(progInst, 'uRows');
+    const uTimeI = gl.getUniformLocation(progInst, 'uTime');
+    const uFill = gl.getUniformLocation(progInst, 'uFill');
+
+    // Quad VBO for instancing (triangle strip of a unit square)
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    const quad = new Float32Array([
+      -0.5,-0.5,  0.5,-0.5,  -0.5,0.5,   0.5,0.5
+    ]);
+    gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+
+    function bindInstancedVBO() {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    }
+
+    // UI elements
+    const $ = id => document.getElementById(id);
+    const modeSel = $('mode');
+    const iterR = $('iterRange'), iterN = $('iterNum');
+    const countR = $('countRange'), countN = $('countNum');
+    const scaleR = $('scaleRange'), scaleN = $('scaleNum');
+    const rowIter = $('row-iter'), rowCount = $('row-count');
+    const fpsEl = $('fps'), cpuEl = $('cpu'), gpuEl = $('gpu'), pxEl = $('px'), modeLabel = $('modeLabel'), noteEl = $('note');
+    const btnToggle = $('toggle'), btnReset = $('reset');
+
+    function syncPair(range, number, cb) {
+      const f = v => { range.value = v; number.value = v; cb(parseFloat(v)); };
+      range.addEventListener('input', e => f(e.target.value));
+      number.addEventListener('input', e => f(e.target.value));
+      f(range.value);
+    }
+
+    const state = {
+      mode: 'fragment',
+      iter: 800,
+      count: 200000,
+      scale: 1.0,
+      running: true
+    };
+
+    modeSel.addEventListener('change', () => {
+      state.mode = modeSel.value;
+      rowIter.style.display = state.mode === 'fragment' ? '' : 'none';
+      rowCount.style.display = state.mode === 'instanced' ? '' : 'none';
+      modeLabel.textContent = state.mode;
+      resize();
+    });
+
+    syncPair(iterR, iterN, v => state.iter = Math.max(50, Math.min(3000, Math.round(v))));
+    syncPair(countR, countN, v => state.count = Math.max(10000, Math.min(1000000, Math.round(v))));
+    syncPair(scaleR, scaleN, v => { state.scale = Math.max(0.5, Math.min(2.0, parseFloat(v))); resize(); });
+
+    btnToggle.addEventListener('click', () => {
+      state.running = !state.running;
+      btnToggle.textContent = state.running ? '暂停' : '继续';
+      if (state.running) requestAnimationFrame(loop);
+    });
+    btnReset.addEventListener('click', () => { fpsEMA = null; cpuEMA = null; gpuEMA = null; });
+
+    // Resize / DPI / scale
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const w = Math.max(1, Math.floor(window.innerWidth * dpr * state.scale));
+      const h = Math.max(1, Math.floor(window.innerHeight * dpr * state.scale));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w; canvas.height = h;
+      }
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      pxEl.textContent = `${(canvas.width*canvas.height/1e6).toFixed(2)} MP`;
+    }
+    window.addEventListener('resize', resize, { passive:true });
+    resize();
+
+    // Stats (EMA smoothing)
+    let last = performance.now();
+    let fpsEMA = null, cpuEMA = null, gpuEMA = null;
+
+    function updateStats(cpuMs) {
+      const now = performance.now();
+      const dt = now - last; last = now;
+      const fps = 1000 / dt;
+      const alpha = 0.15;
+      fpsEMA = fpsEMA == null ? fps : fpsEMA*(1-alpha) + fps*alpha;
+      cpuEMA = cpuEMA == null ? cpuMs : cpuEMA*(1-alpha) + cpuMs*alpha;
+
+      const gpuMs = pollGpuTime();
+      if (gpuMs != null) {
+        gpuEMA = gpuEMA == null ? gpuMs : gpuEMA*(1-alpha) + gpuMs*alpha;
+      }
+
+      fpsEl.textContent = `${fpsEMA.toFixed(1)}`;
+      cpuEl.textContent = `${cpuEMA.toFixed(2)} ms`;
+      gpuEl.textContent = timerExt ? (gpuEMA!=null ? `${gpuEMA.toFixed(2)} ms` : '…') : 'N/A';
+      noteEl.textContent = timerExt ? 'GPU 计时器已启用（ns 精度）' : 'GPU 计时器不可用（显示 N/A）';
+    }
+
+    // Renderers
+    function drawFragment(timeSec) {
+      gl.useProgram(progFrag);
+      gl.uniform2f(uRes, canvas.width, canvas.height);
+      gl.uniform1f(uTime, timeSec);
+      gl.uniform1i(uIter, state.iter);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    function drawInstanced(timeSec) {
+      gl.useProgram(progInst);
+      gl.uniform2f(uCanvas, canvas.width, canvas.height);
+      const cols = Math.max(1, Math.floor(Math.sqrt(state.count)));
+      const rows = Math.max(1, Math.ceil(state.count / cols));
+      gl.uniform1i(uCols, cols);
+      gl.uniform1i(uRows, rows);
+      gl.uniform1f(uTimeI, timeSec);
+      gl.uniform1f(uFill, 0.8);
+      bindInstancedVBO();
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, state.count);
+    }
+
+    // Main loop
+    function loop(t) {
+      if (!state.running) return;
+      const t0 = performance.now();
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.clearColor(0.05,0.06,0.08,1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      beginGpuTimer();
+      const timeSec = t * 0.001;
+      if (state.mode === 'fragment') {
+        drawFragment(timeSec);
+      } else {
+        drawInstanced(timeSec);
+      }
+      endGpuTimer();
+
+      const cpuMs = performance.now() - t0;
+      updateStats(cpuMs);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
